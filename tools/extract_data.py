@@ -234,7 +234,7 @@ def main():
         sig = (en, tuple((e["m"], round(e.get("mag", 0), 2), e.get("dur", 0)) for e in v["effects"]))
         target = MERGE.get(ed) or seen.get(sig)
         if target and target != ed:
-            F[ed] = [plug, int(loc, 16), target]; continue
+            F[ed] = [plugfile, int(loc, 16), target]; continue
         seen.setdefault(sig, ed)
         effs = []
         for e in v["effects"]:
@@ -246,17 +246,94 @@ def main():
         else: src = "M:" + os.path.splitext(plugfile)[0]
         if ed in MERGE.values(): src += "+SS"
         I.append([ed, en, ru, src, v.get("value"), round(v.get("weight", 0), 3), effs])
-        F[ed] = [plug, int(loc, 16)]
+        F[ed] = [plugfile, int(loc, 16)]
     E = [None] * len(used)
     for m, idx in used.items():
         g = mgef.get(m, {}); nm = g.get("name") or {}
         E[idx] = [g.get("edid"), nm.get("english") or nm.get("russian"), nm.get("russian") or nm.get("english"), g.get("flags", 0), round(g.get("cost", 0), 4)]
+
+    # ---- containers: every placed container (REFR of a CONT) with its name and where it stands ----
+    cont, place, refs = {}, {}, {}
+    for fn in order:
+        bb = open(files[fn.lower()], "rb").read()
+        if b"CONT" not in bb: continue
+        hsz = struct.unpack_from("<I", bb, 4)[0]; localized = bool(struct.unpack_from("<I", bb, 8)[0] & 0x80)
+        masters = [v.rstrip(b"\0").decode("latin1") for t, v in subrecords(bb[24:24 + hsz]) if t == b"MAST"] + [fn]
+        plug = os.path.splitext(fn)[0].lower()
+        if localized: load_strings(plug)
+
+        def cname(sv):
+            if not localized:
+                s = sv.rstrip(b"\0").decode("utf-8", "replace")
+                cyr = any("Ѐ" <= ch <= "ӿ" for ch in s)
+                return {"english": None if cyr else s, "russian": s if cyr else None}
+            sid = struct.unpack_from("<I", sv)[0]
+            return {l: strings.get(plug, {}).get(l, {}).get(sid) for l in LANGS}
+
+        def ckey(fid):
+            mi = fid >> 24; return (masters[mi] if mi < len(masters) else fn).lower() + ":" + format(fid & 0xFFFFFF, "06X")
+
+        def merge(tbl, k, v):
+            old = tbl.get(k)
+            if old and isinstance(old, dict) and isinstance(v, dict):
+                v = dict(v); v["name"] = {l: (v.get("name") or {}).get(l) or (old.get("name") or {}).get(l) for l in LANGS}
+            tbl[k] = v
+
+        def walk2(p, end, world, cell):
+            while p < end:
+                t = bb[p:p + 4]
+                if t == b"GRUP":
+                    gs, label, gt = struct.unpack_from("<I4si", bb, p + 4)
+                    if gt == 0 and label not in (b"CONT", b"CELL", b"WRLD"):
+                        p += gs; continue
+                    lab = struct.unpack_from("<I", label)[0]
+                    if gt == 1: walk2(p + 24, p + gs, ckey(lab), None)
+                    elif gt in (6, 8, 9): walk2(p + 24, p + gs, world, ckey(lab))
+                    else: walk2(p + 24, p + gs, world, cell)
+                    p += gs; continue
+                ds, fl, fid = struct.unpack_from("<III", bb, p + 4)
+                if t in (b"CONT", b"CELL", b"WRLD", b"REFR") and not fl & 0x20:
+                    data = bb[p + 24:p + 24 + ds]
+                    if fl & 0x40000: data = zlib.decompress(data[4:])
+                    k = ckey(fid)
+                    if t == b"REFR":
+                        for st, sv in subrecords(data):
+                            if st == b"NAME":
+                                refs[k] = (ckey(struct.unpack_from("<I", sv)[0]), cell, world); break
+                    else:
+                        r = {}
+                        for st, sv in subrecords(data):
+                            if st == b"FULL": r["name"] = cname(sv)
+                            elif t == b"CONT" and st == b"DATA": r["respawn"] = bool(sv[0] & 2)
+                            elif t == b"CELL" and st == b"DATA": r["interior"] = bool(sv[0] & 1)
+                        merge(cont if t == b"CONT" else place, k, r)
+                p += 24 + ds
+        walk2(24 + hsz, len(bb), None, None)
+
+    names, nidx = [], {}
+    def nm(d):
+        d = d or {}
+        en = d.get("english") or d.get("russian") or ""; ru = d.get("russian") or en
+        if not en: return -1
+        if (en, ru) not in nidx: nidx[(en, ru)] = len(names); names.append([en, ru])
+        return nidx[(en, ru)]
+    C = {}
+    for rk, (bk, cell, world) in refs.items():
+        b = cont.get(bk)
+        if b is None: continue
+        c = place.get(cell) or {}
+        where = c if c.get("interior") or not world else place.get(world) or c
+        pf, loc = rk.split(":")
+        C.setdefault(pf, []).append([int(loc, 16), nm(b.get("name")), nm(where.get("name")), 1 if b.get("respawn") else 0])
+    conts = json.dumps({"N": names, "R": C}, ensure_ascii=False, separators=(",", ":"))
+    print(f"containers: {sum(len(v) for v in C.values())} placed containers, {len(names)} names")
 
     data = json.dumps({"E": E, "I": I}, ensure_ascii=False, separators=(",", ":"))
     fidmap = json.dumps(F, separators=(",", ":"))
     here = os.path.dirname(os.path.abspath(__file__))
     open(os.path.join(here, "data.json"), "w", encoding="utf-8").write(data)
     open(os.path.join(here, "fidmap.json"), "w", encoding="utf-8").write(fidmap)
+    open(os.path.join(here, "conts.json"), "w", encoding="utf-8").write(conts)
     mods = sorted({i[3][2:] for i in I if i[3].startswith("M:")})
     print(f"{len(order)} plugins in load order, {len(I)} ingredients, {len(E)} effects, {len(F) - len(I)} merged copies")
     print("ingredients from mods:", ", ".join(f"{m} ({sum(1 for i in I if i[3] == 'M:' + m)})" for m in mods) or "none")
@@ -264,6 +341,7 @@ def main():
         html = open(a.inject, encoding="utf-8").read()
         html = re.sub(r"^const DATA=.*;$", lambda _: "const DATA=" + data + ";", html, count=1, flags=re.M)
         html = re.sub(r"^const FIDMAP=.*;$", lambda _: "const FIDMAP=" + fidmap + ";", html, count=1, flags=re.M)
+        html = re.sub(r"^const CONTS=.*;$", lambda _: "const CONTS=" + conts + ";", html, count=1, flags=re.M)
         open(a.inject, "w", encoding="utf-8").write(html)
         print("updated", a.inject)
 
